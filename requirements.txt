@@ -1,0 +1,10 @@
+ultralytics>=8.2
+mediapipe>=0.10.14
+opencv-python
+librosa>=0.10
+soundfile
+numpy
+pyyaml
+roboflow
+pandas
+matplotlib

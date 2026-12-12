@@ -1,0 +1,11 @@
+# Data / models / outputs (large or regenerable)
+data/raw/
+data/processed/
+recordings/**/*.mp4
+recordings/**/*.mov
+models/*.task
+runs/
+outputs/
+*.pt
+__pycache__/
+.ipynb_checkpoints/

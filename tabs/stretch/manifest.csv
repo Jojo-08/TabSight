@@ -1,0 +1,6 @@
+clip_id,group,n_notes,n_ambiguous,n_non_lowest,title
+stretch01,stretch_0_12,12,10,10,E-minor pentatonic 12th-fret box (frets 7-12)
+stretch02,stretch_0_12,12,11,9,"Same note A3 across 3 positions (5:12, 4:7, 3:2)"
+stretch03,stretch_0_12,12,11,11,A-minor diagonal run (frets 5-10)
+stretch04,stretch_0_12,12,11,10,Mid-neck C-major melody (frets 5-9)
+stretch05,stretch_0_12,12,8,7,Full neck climb (frets 0 -> 12)

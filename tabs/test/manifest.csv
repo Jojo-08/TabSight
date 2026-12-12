@@ -1,0 +1,21 @@
+clip_id,group,n_notes,n_ambiguous,n_non_lowest,title
+riff01,open,12,6,0,Open E-minor climb (frets 0-3)
+riff02,open,12,7,0,Open G-major arpeggio walk
+riff03,open,12,7,0,Open C-major cowboy scale
+riff04,open,12,6,0,Open A-minor folk motif
+riff05,open,12,6,0,Open D-pentatonic melody
+riff06,closed,12,6,6,A-minor pentatonic box (frets 2-5)
+riff07,closed,12,6,6,Bassline on Low E & A (5th fret A2/D3)
+riff08,closed,12,7,7,Mid-neck C-major box (frets 2-5)
+riff09,closed,12,7,7,Closed G-major rock riff (frets 2-5)
+riff10,closed,12,8,8,Blues turnaround on strings 4-2 (frets 2-5)
+riff11,closed,12,7,7,Upper-strings closed melody (B3/C4/E4 fretted)
+riff12,closed,12,6,6,Descending closed scale from E4 (2:5) to A2 (6:5)
+riff13,closed,12,11,11,Syncopated 5th-fret anchor lick
+riff14,mixed,12,8,4,Same-pitch echo: A2 & D3 (open then 5th fret)
+riff15,mixed,12,9,3,Same-pitch echo: E4 & B3 (fretted then open)
+riff16,mixed,12,8,5,Low-to-high position shift (C4 as 2:1 then 3:5)
+riff17,mixed,12,7,4,High-to-low shift (G3 as 4:5 then 3:0)
+riff18,mixed,12,8,4,Alternating pedal open A2 with fretted D3/G3
+riff19,mixed,12,11,6,String-skipping mixed lick (tests transition prior)
+riff20,mixed,14,7,6,Full-range phrase (frets 0-5 across all 6 strings)
