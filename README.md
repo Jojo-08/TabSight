@@ -15,15 +15,3 @@ TabSight/
 └── outputs/     generated CSVs, plots, annotated videos (git-ignored)
 ```
 
-## Day 1 checklist
-1. [ ] Upload this folder to Google Drive, open `notebooks/day1_colab.ipynb` in Colab (T4 GPU)
-2. [ ] Run env check + Roboflow download + `audit_dataset.py`
-   - polygons, not boxes?
-   - every Zone1-12 + Hand present in val/test? any very rare class?
-   - leakage across splits? -> `--resplit`
-3. [ ] Record 2-3 pilot clips following `recordings/RECORDING_GUIDE.md`
-4. [ ] `pilot_audio.py` on each clip: onset count matches the tab? pitch accuracy >= 90%?
-5. [ ] `pilot_hands.py` on each clip: fretting hand detected at >= 90% of onsets?
-6. [ ] Write down what failed -> that decides Day 2 (camera angle, onset threshold, own labels)
-
-All scripts also run locally: `pip install -r requirements.txt` (needs ffmpeg on PATH for video audio).
