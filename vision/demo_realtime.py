@@ -1,21 +1,25 @@
 """Real-time TabSight webcam & video detector demo (YOLOv8n-seg + RANSAC 12-TET + MediaPipe).
 
-How it stays fast even on a laptop CPU:
-  - Calibrates the fixed-camera 6-string x 12-fret grid over the first ~20 frames using
-    YOLOv8n-seg + RANSAC 12-TET scale recovery.
-  - Once locked, runs MediaPipe Hands every frame at full webcam FPS and maps fingertips
-    (I, M, R, P) onto live (string, fret) positions & musical note names.
+Tracks the guitar neck LIVE as you move/tilt while playing:
+  - Runs YOLOv8n-seg every --yolo-every frames (default 3; use 5 on slower laptop CPUs)
+    and fits the RANSAC 12-TET 6-string x 12-fret grid from visible fret zones (reconstructing
+    hand-occluded Zone1-Zone4 live).
+  - Applies canonical EMA smoothing (--smooth, default 0.35) so the grid glides smoothly with
+    guitar movement without jitter.
+  - Runs MediaPipe Hands every frame at full webcam FPS and maps fingertips (I, M, R, P)
+    onto live (string, fret) positions & musical note names.
 
 Interactive hotkeys (webcam / GUI mode):
-  r : recalibrate fretboard grid (hold hand off neck for ~1 sec)
-  y : toggle live raw YOLOv8n-seg mask overlay (slower on CPU, great for showing YOLO live)
+  l : toggle LIVE TRACKING <-> LOCKED grid
+  r : reset / recalibrate grid from scratch
+  y : toggle raw YOLOv8n-seg mask overlay
   f : toggle fret scope (0-5 core <-> 0-12 stretch)
   s : toggle top string (6 Low-E <-> 1 High-e)
   m : toggle horizontal mirror
   q : quit
 
 Usage (live webcam on laptop):
-  python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt --source 0
+  python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt --source 0 --mirror --yolo-every 5
 
 Usage (render preview video on Colab, headless):
   python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt \
@@ -44,6 +48,135 @@ FINGER_COLORS = {
 }
 
 
+def canonicalize_grid(grid: dict) -> dict:
+    """Shift grid origin to the nut (so s_nut == 0) for drift-free EMA blending across frames."""
+    origin = np.array(grid["origin"], dtype=float)
+    u = np.array(grid["u"], dtype=float)
+    v = np.array(grid["v"], dtype=float)
+    s_nut = float(grid["s_nut"])
+    nut_xy = origin + s_nut * u
+
+    m_top, b_top = grid["taper_top"]
+    m_bot, b_bot = grid["taper_bot"]
+    b_top_c = m_top * s_nut + b_top
+    b_bot_c = m_bot * s_nut + b_bot
+    wires = {f: float(grid["fret_wires_s"][str(f)]) - s_nut for f in range(13)}
+
+    return {
+        "image_size": grid["image_size"],
+        "top_string": grid["top_string"],
+        "edge_margin": grid["edge_margin"],
+        "nut_xy": nut_xy,
+        "u": u,
+        "v": v,
+        "scale_length_px": float(grid["scale_length_px"]),
+        "taper_top": [float(m_top), float(b_top_c)],
+        "taper_bot": [float(m_bot), float(b_bot_c)],
+        "wires": wires,
+    }
+
+
+def rebuild_grid(canon: dict) -> dict:
+    """Rebuild full grid dict (positions + zone_quads) from canonical nut-anchored parameters."""
+    nut_xy = canon["nut_xy"]
+    u = canon["u"] / max(1e-9, float(np.linalg.norm(canon["u"])))
+    v = np.array([-u[1], u[0]])
+    if v[1] < 0:
+        v = -v
+    m_top, b_top = canon["taper_top"]
+    m_bot, b_bot = canon["taper_bot"]
+    wires = canon["wires"]
+    top_string = canon["top_string"]
+    edge_margin = canon["edge_margin"]
+
+    def st_to_xy(s_val: float, t_val: float):
+        pt = nut_xy + s_val * u + t_val * v
+        return [float(pt[0]), float(pt[1])]
+
+    strings_top_to_bot = [6, 5, 4, 3, 2, 1] if top_string == 6 else [1, 2, 3, 4, 5, 6]
+    string_frac = {
+        s_num: edge_margin + (1.0 - 2.0 * edge_margin) * (idx / 5.0)
+        for idx, s_num in enumerate(strings_top_to_bot)
+    }
+
+    positions, zone_quads = {}, {}
+    for f in range(0, 13):
+        if f == 0:
+            s_pos = wires[0]
+        else:
+            s0, s1 = wires[f - 1], wires[f]
+            s_pos = s0 + 0.55 * (s1 - s0)
+            zone_quads[str(f)] = [
+                st_to_xy(s0, m_top * s0 + b_top),
+                st_to_xy(s1, m_top * s1 + b_top),
+                st_to_xy(s1, m_bot * s1 + b_bot),
+                st_to_xy(s0, m_bot * s0 + b_bot),
+            ]
+        t_hi = m_top * s_pos + b_top
+        t_lo = m_bot * s_pos + b_bot
+        for s_num, frac in string_frac.items():
+            t_pos = t_hi + frac * (t_lo - t_hi)
+            positions[f"{s_num}:{f}"] = {
+                "xy": st_to_xy(s_pos, t_pos),
+                "s": float(s_pos),
+                "t": float(t_pos),
+                "fret_width_px": float(wires[max(1, f)] - wires[max(0, f - 1)]),
+                "string_gap_px": float((t_lo - t_hi) * (1.0 - 2.0 * edge_margin) / 5.0),
+            }
+
+    s_mid5 = 0.5 * (wires[0] + wires[5])
+    mean_neck_w = float((m_bot * s_mid5 + b_bot) - (m_top * s_mid5 + b_top))
+    return {
+        "image_size": canon["image_size"],
+        "top_string": top_string,
+        "edge_margin": edge_margin,
+        "origin": [float(nut_xy[0]), float(nut_xy[1])],
+        "u": [float(u[0]), float(u[1])],
+        "v": [float(v[0]), float(v[1])],
+        "s_nut": 0.0,
+        "scale_length_px": float(canon["scale_length_px"]),
+        "taper_top": [float(m_top), float(b_top)],
+        "taper_bot": [float(m_bot), float(b_bot)],
+        "fret_wires_s": {str(k): float(val) for k, val in wires.items()},
+        "mean_fret1_5_width_px": round((wires[5] - wires[0]) / 5.0, 1),
+        "mean_string_gap_px": round(mean_neck_w * (1.0 - 2.0 * edge_margin) / 5.0, 1),
+        "zone_quads": zone_quads,
+        "positions": positions,
+    }
+
+
+def blend_grids(prev_grid: dict, new_grid: dict, alpha: float = 0.35, img_w: int = 1280) -> dict:
+    """EMA-blend new_grid into prev_grid with sanity guards against single-frame outliers."""
+    if prev_grid is None:
+        return rebuild_grid(canonicalize_grid(new_grid))
+
+    c_prev = canonicalize_grid(prev_grid)
+    c_new = canonicalize_grid(new_grid)
+
+    # Sanity guards: reject wild scale jumps, direction flips, or nut teleports
+    scale_ratio = c_new["scale_length_px"] / max(1.0, c_prev["scale_length_px"])
+    nut_jump = float(np.linalg.norm(c_new["nut_xy"] - c_prev["nut_xy"]))
+    if not (0.75 <= scale_ratio <= 1.33) or nut_jump > 0.25 * img_w or float(np.dot(c_prev["u"], c_new["u"])) < 0.7:
+        return prev_grid
+
+    a = float(np.clip(alpha, 0.05, 1.0))
+    u_blend = (1.0 - a) * c_prev["u"] + a * c_new["u"]
+    u_blend /= max(1e-9, float(np.linalg.norm(u_blend)))
+    blended = {
+        "image_size": c_new["image_size"],
+        "top_string": c_new["top_string"],
+        "edge_margin": c_new["edge_margin"],
+        "nut_xy": (1.0 - a) * c_prev["nut_xy"] + a * c_new["nut_xy"],
+        "u": u_blend,
+        "v": c_new["v"],
+        "scale_length_px": (1.0 - a) * c_prev["scale_length_px"] + a * c_new["scale_length_px"],
+        "taper_top": [(1.0 - a) * c_prev["taper_top"][i] + a * c_new["taper_top"][i] for i in range(2)],
+        "taper_bot": [(1.0 - a) * c_prev["taper_bot"][i] + a * c_new["taper_bot"][i] for i in range(2)],
+        "wires": {f: (1.0 - a) * c_prev["wires"][f] + a * c_new["wires"][f] for f in range(13)},
+    }
+    return rebuild_grid(blended)
+
+
 def map_fingertips_to_cells(tips_px, grid: dict, max_fret: int = 5):
     """Map (4,2) pixel fingertips (I,M,R,P) -> list of (finger_name, string, fret, dist_norm)."""
     origin = np.array(grid["origin"], dtype=float)
@@ -56,7 +189,6 @@ def map_fingertips_to_cells(tips_px, grid: dict, max_fret: int = 5):
     rel = tips_px - origin
     s_vals = rel @ u
     t_vals = rel @ v
-    # Reject picking hand over pickups
     if float(np.median(s_vals)) > s_wire12 + 1.5 * mean_fw:
         return []
 
@@ -69,7 +201,6 @@ def map_fingertips_to_cells(tips_px, grid: dict, max_fret: int = 5):
         t_lo = m_top * sv + b_top
         t_hi = m_bot * sv + b_bot
         neck_h = max(10.0, t_hi - t_lo)
-        # Allow a small margin below/above neck edge for curled fingertips
         if tv < t_lo - 0.25 * neck_h or tv > t_hi + 0.35 * neck_h:
             continue
 
@@ -88,23 +219,26 @@ def map_fingertips_to_cells(tips_px, grid: dict, max_fret: int = 5):
     return active
 
 
-def draw_hud(frame, fps_val: float, calibrated: bool, calib_prog: str, max_fret: int,
+def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret: int,
              active_cells, show_yolo: bool, top_string: int):
     h, w = frame.shape[:2]
-    # Top semi-transparent bar
     bar = frame.copy()
     cv2.rectangle(bar, (0, 0), (w, 66), (18, 20, 26), -1)
     cv2.addWeighted(bar, 0.72, frame, 0.28, 0, frame)
 
-    status = f"GRID LOCKED (Frets 0-{max_fret})" if calibrated else f"CALIBRATING GRID {calib_prog}..."
-    col = (80, 255, 140) if calibrated else (0, 200, 255)
-    cv2.putText(frame, f"TabSight Live | {status} | {fps_val:4.1f} FPS", (14, 26),
+    if not calibrated:
+        status, col = "SEARCHING FOR FRETBOARD...", (0, 200, 255)
+    elif live_track:
+        status, col = f"LIVE TRACKING (Frets 0-{max_fret})", (80, 255, 140)
+    else:
+        status, col = f"GRID LOCKED (Frets 0-{max_fret})", (255, 220, 80)
+
+    cv2.putText(frame, f"TabSight | {status} | {fps_val:4.1f} FPS", (14, 26),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.68, col, 2, cv2.LINE_AA)
 
     if active_cells:
-        # On each string, the highest active fret determines the sounding note
         by_str = {}
-        for fn, s_num, fr, d in active_cells:
+        for fn, s_num, fr, _ in active_cells:
             if s_num not in by_str or fr > by_str[s_num][1]:
                 by_str[s_num] = (fn, fr)
         chips = [
@@ -116,10 +250,10 @@ def draw_hud(frame, fps_val: float, calibrated: bool, calib_prog: str, max_fret:
         line2 = "Active: Open / No fingers on fretboard"
     cv2.putText(frame, line2, (14, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA)
 
-    # Bottom hotkey hint strip
-    hint = f"[r] recalib  [y] yolo:{'ON' if show_yolo else 'OFF'}  [f] 0-{max_fret}  [s] top:S{top_string}  [m] mirror  [q] quit"
+    hint = (f"[l] track:{'LIVE' if live_track else 'LOCK'}  [r] reset  "
+            f"[y] yolo:{'ON' if show_yolo else 'OFF'}  [f] 0-{max_fret}  [s] top:S{top_string}  [m] mirror  [q] quit")
     cv2.rectangle(frame, (0, h - 26), (w, h), (18, 20, 26), -1)
-    cv2.putText(frame, hint, (12, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (185, 195, 210), 1, cv2.LINE_AA)
+    cv2.putText(frame, hint, (12, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (185, 195, 210), 1, cv2.LINE_AA)
     return frame
 
 
@@ -128,13 +262,17 @@ def main():
     ap.add_argument("--weights", required=True, help="Trained YOLOv8-seg best.pt")
     ap.add_argument("--source", default="0", help="Webcam index ('0') or path to video file")
     ap.add_argument("--model", default="models/hand_landmarker.task", help="MediaPipe hand model path")
-    ap.add_argument("--calib-frames", type=int, default=20, help="YOLO frames used to lock RANSAC grid")
+    ap.add_argument("--yolo-every", type=int, default=3,
+                    help="Run YOLOv8-seg every N frames for live tracking (1=every frame GPU, 3-5=fast CPU)")
+    ap.add_argument("--smooth", type=float, default=0.35,
+                    help="EMA smoothing factor in (0,1]: lower=smoother, higher=snappier tracking")
     ap.add_argument("--conf", type=float, default=0.30, help="YOLO confidence threshold")
     ap.add_argument("--max-fret", type=int, default=5, choices=[5, 12])
     ap.add_argument("--top-string", type=int, default=6, choices=[1, 6])
     ap.add_argument("--fretting-hand", default="any", choices=["any", "Left", "Right"])
     ap.add_argument("--mirror", action="store_true", help="Horizontally flip frames (useful for raw webcams)")
-    ap.add_argument("--show-yolo", action="store_true", help="Also overlay live YOLO masks after calibration")
+    ap.add_argument("--show-yolo", action="store_true", help="Overlay live YOLO masks alongside grid")
+    ap.add_argument("--locked", action="store_true", help="Start with grid locked after first fit")
     ap.add_argument("--save", default=None, help="Optional output .mp4 path to record the demo")
     ap.add_argument("--no-gui", action="store_true", help="Headless mode (for Colab video export)")
     args = ap.parse_args()
@@ -169,8 +307,8 @@ def main():
     )
 
     grid = None
-    calib_dets = []
-    calib_count = 0
+    recent_dets = deque(maxlen=3)  # short rolling window (3 YOLO frames) stabilizes RANSAC while staying responsive
+    live_track = not args.locked
     max_fret = args.max_fret
     top_string = args.top_string
     mirror = args.mirror
@@ -188,30 +326,33 @@ def main():
                 frame = cv2.flip(frame, 1)
 
             vis = frame.copy()
-            # 1. Calibration or live YOLO overlay
-            need_yolo = (grid is None) or show_yolo
-            if need_yolo:
+            # 1. Live YOLO update every --yolo-every frames (or every frame until first lock)
+            run_yolo = (grid is None) or show_yolo or (live_track and frame_idx % max(1, args.yolo_every) == 0)
+            if run_yolo:
                 res = yolo.predict(frame, conf=args.conf, verbose=False)[0]
                 if show_yolo:
                     vis = res.plot()
-                if grid is None:
+                if grid is None or live_track:
+                    frame_dets = []
                     if res.masks is not None and res.boxes is not None:
                         for poly, cls_id, conf in zip(
                             res.masks.xy, res.boxes.cls.int().tolist(), res.boxes.conf.tolist()
                         ):
                             z = parse_zone_num(names[cls_id])
                             if z is not None and 1 <= z <= 12 and len(poly) >= 3:
-                                calib_dets.append({"zone": z, "conf": float(conf), "poly": np.asarray(poly, float)})
-                    calib_count += 1
-                    if calib_count >= args.calib_frames and len(calib_dets) >= 8:
-                        try:
-                            grid = fit_grid_from_detections(calib_dets, w, h, top_string=top_string)
-                            print(f"[Calibrated] {grid['inlier_detections']}/{grid['total_detections']} inliers "
-                                  f"| scale={grid['scale_length_px']:.0f}px")
-                        except ValueError:
-                            calib_count = max(0, calib_count - 5)
+                                frame_dets.append({"zone": z, "conf": float(conf), "poly": np.asarray(poly, float)})
+                    if frame_dets:
+                        recent_dets.append(frame_dets)
+                        pooled = [d for batch in recent_dets for d in batch]
+                        if len(pooled) >= 4:
+                            try:
+                                cand = fit_grid_from_detections(pooled, w, h, top_string=top_string)
+                                if cand["inlier_detections"] >= 3:
+                                    grid = blend_grids(grid, cand, alpha=args.smooth, img_w=w)
+                            except ValueError:
+                                pass
 
-            # 2. MediaPipe hand tracking
+            # 2. MediaPipe hand tracking (every frame)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             ts_ms = int(frame_idx * 1000 / max(1.0, fps_in))
             mp_res = hand_lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts_ms)
@@ -239,8 +380,7 @@ def main():
             now = time.perf_counter()
             fps_hist.append(1.0 / max(1e-4, now - t_prev))
             t_prev = now
-            vis = draw_hud(vis, float(np.mean(fps_hist)), grid is not None,
-                           f"{min(calib_count, args.calib_frames)}/{args.calib_frames}",
+            vis = draw_hud(vis, float(np.mean(fps_hist)), grid is not None, live_track,
                            max_fret, active_cells, show_yolo, top_string)
 
             if writer is not None:
@@ -250,17 +390,22 @@ def main():
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
+                elif key == ord("l"):
+                    live_track = not live_track
                 elif key == ord("r"):
-                    grid, calib_dets, calib_count = None, [], 0
-                    print("[Recalibrating grid...]")
+                    grid = None
+                    recent_dets.clear()
+                    live_track = True
                 elif key == ord("y"):
                     show_yolo = not show_yolo
                 elif key == ord("f"):
                     max_fret = 12 if max_fret == 5 else 5
                 elif key == ord("s"):
                     top_string = 1 if top_string == 6 else 6
-                    if len(calib_dets) >= 8:
-                        grid = fit_grid_from_detections(calib_dets, w, h, top_string=top_string)
+                    if grid is not None:
+                        c = canonicalize_grid(grid)
+                        c["top_string"] = top_string
+                        grid = rebuild_grid(c)
                 elif key == ord("m"):
                     mirror = not mirror
             frame_idx += 1

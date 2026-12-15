@@ -40,7 +40,7 @@ def load_names(root: Path):
     m = re.search(r"^names:\s*\[(.*?)\]", text, re.M | re.S)
     if m:
         return [s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()]
-    m = re.search(r"^names:\s*\n((?:\s+.*\n?)+)", text, re.M)
+    m = re.search(r"^names:\s*\n((?:\s*(?:-|\d+:).*\n?)+)", text, re.M)
     if m:
         return [re.sub(r"^\s*(-|\d+:)\s*", "", l).strip().strip("'\"")
                 for l in m.group(1).splitlines() if l.strip()]

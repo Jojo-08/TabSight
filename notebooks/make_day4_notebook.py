@@ -2,41 +2,42 @@ import json
 from pathlib import Path
 
 cells = [
-    ("md", "# TabSight - Day 4: YOLOv8 Ablations, 20-Clip Benchmark & Real-Time Demo\n"
-           "Upload the new/updated files (`tabs/make_test_riffs.py`, `tabs/test/`, `tabs/stretch/`, "
-           "`fusion/decode_tab.py`, `eval/run_benchmark.py`, `vision/demo_realtime.py`, `vision/train_yolo.py`, "
-           "and this notebook) to `MyDrive/Colab Notebooks/TabSight/` first."),
+    ("md", "# TabSight - Day 4: Video-Grouped Split, YOLOv8 Ablations, 20-Clip Benchmark & Real-Time Demo\n"
+           "Make sure your latest code (`git pull` or Google Drive sync) is up to date before running."),
     ("code", "from google.colab import drive\ndrive.mount('/content/drive')\n"
              "%cd \"/content/drive/MyDrive/Colab Notebooks/TabSight\"\n!pip -q install -r requirements.txt"),
-    ("md", "## 1. Rebuild local polygon dataset (only needed if running Section 2 YOLO ablations)\n"
-           "Colab resets `/content` on reconnect, so this copies the fixed polygon dataset to fast local SSD (~10s)."),
+    ("md", "## 1. Build Both Local Polygon Datasets (Default Split + Leak-Free Video-Grouped Split)\n"
+           "- `/content/fretboard_poly`: Roboflow default split (all 10 YouTube videos span train/val/test)\n"
+           "- `/content/fretboard_vid_split`: **Strict video-grouped split** (7 train / 1 val / 2 test YouTube videos, "
+           "zero shared guitars across splits, val/test deduplicated to 1 copy per base frame — fulfills proposal Section 4)"),
     ("code", "import os\n"
              "if not os.path.exists('/content/fretboard_poly/data.yaml'):\n"
              "    !python data/fix_box_labels.py --src data/raw/guitar-fretboard-4 --dst /content/fretboard_poly\n"
-             "else:\n"
-             "    print('Local /content/fretboard_poly already ready.')"),
-    ("md", "## 2. YOLOv8 Deep CV Ablations (evaluated on `val` split to keep test hygiene)\n"
-           "Compare against your existing COCO-pretrained `baseline_n` (`runs/seg/experiments.csv`):\n"
-           "- **Transfer Learning vs. From-Scratch:** `--model yolov8n-seg.yaml` (random init, 60 epochs)\n"
-           "- **Augmentation Ablation:** `--fliplr 0` (disables horizontal mirroring of neck)\n"
-           "- **Model Size Tradeoff (optional):** `--model yolov8s-seg.pt` (~11.8M params vs ~3.3M nano)"),
-    ("code", "# Experiment A: From-scratch YOLOv8n-seg (random weights, no COCO pretraining) ~20 min\n"
-             "!python vision/train_yolo.py --data /content/fretboard_poly/data.yaml \\\n"
-             "    --model yolov8n-seg.yaml --name scratch_n --epochs 60 --split val"),
-    ("code", "# Experiment B: No horizontal flip augmentation (preserves Nut->Bridge left/right order) ~20 min\n"
-             "!python vision/train_yolo.py --data /content/fretboard_poly/data.yaml \\\n"
-             "    --model yolov8n-seg.pt --name noflip_n --epochs 60 --fliplr 0 --split val"),
-    ("code", "# Experiment C (Optional): Larger YOLOv8s-seg backbone (accuracy vs FPS tradeoff)\n"
-             "# !python vision/train_yolo.py --data /content/fretboard_poly/data.yaml \\\n"
-             "#     --model yolov8s-seg.pt --name baseline_s --epochs 60 --split val\n\n"
+             "if not os.path.exists('/content/fretboard_vid_split/data.yaml'):\n"
+             "    !python data/fix_box_labels.py --src data/raw/guitar-fretboard-4 --dst /content/fretboard_vid_split --split-by-video\n"
+             "!python data/audit_dataset.py --root /content/fretboard_vid_split --group-regex \"^(yt-.+)-\\d+_\" | tail -n 8"),
+    ("md", "## 2. YOLOv8 Deep CV Experiments\n"
+           "All experiments log to `runs/seg/experiments.csv`:\n"
+           "- **2A (`vid_split_n`):** Leak-free video-grouped split (unseen YouTube guitars!) — compare directly vs. default-split `baseline_n` (`0.997`)\n"
+           "- **2B (`scratch_n`):** From-scratch random init (`yolov8n-seg.yaml`) vs. COCO pretrained\n"
+           "- **2C (`noflip_n`):** Augmentation ablation (`--fliplr 0`, preserves Nut->Bridge left/right direction)"),
+    ("code", "# Experiment 2A (PRIORITY): Leak-free video-grouped split (evaluates on unseen test videos)\n"
+             "!python vision/train_yolo.py --data /content/fretboard_vid_split/data.yaml \\\n"
+             "    --model yolov8n-seg.pt --name vid_split_n --epochs 60 --split test"),
+    ("code", "# Experiment 2B: Transfer learning vs. from-scratch (on video-grouped split, val)\n"
+             "!python vision/train_yolo.py --data /content/fretboard_vid_split/data.yaml \\\n"
+             "    --model yolov8n-seg.yaml --name scratch_vid_n --epochs 60 --split val"),
+    ("code", "# Experiment 2C: No horizontal flip ablation (on video-grouped split, val)\n"
+             "!python vision/train_yolo.py --data /content/fretboard_vid_split/data.yaml \\\n"
+             "    --model yolov8n-seg.pt --name noflip_vid_n --epochs 60 --fliplr 0 --split val\n\n"
              "import pandas as pd\n"
              "pd.read_csv('runs/seg/experiments.csv')"),
     ("md", "## 3. Batch Benchmark on Unseen Test Clips (Frets 0-5)\n"
-           "Upload your recorded test videos (`riff01.mp4` .. `riff20.mp4`) to `recordings/test/`.\n"
-           "All intermediate CSVs/JSONs are cached in `outputs/eval/clips/`, so re-running is safe after disconnects."),
+           "Record `riff01.mp4` .. `riff20.mp4` using `recordings/TEST_RIFFS_SHEET.txt` and put them in `recordings/test/`.\n"
+           "Intermediate files are cached in `outputs/eval/clips/`, so re-running after disconnects never loses progress."),
     ("code", "# Quick smoke test on pilot01 cached outputs first (~2s)\n"
              "!python eval/run_benchmark.py --tabs tabs --cache outputs/pilot --out outputs/eval_pilot --max-fret 5 --sweep"),
-    ("code", "# Full unseen test set benchmark (recordings/test/riff01.mp4 .. riff20.mp4)\n"
+    ("code", "# Full unseen 20-clip benchmark (recordings/test/riff01.mp4 .. riff20.mp4)\n"
              "!python eval/run_benchmark.py \\\n"
              "    --videos recordings/test \\\n"
              "    --tabs tabs/test \\\n"
@@ -59,14 +60,15 @@ cells = [
              "#     --top-string 6 \\\n"
              "#     --cache outputs/eval_stretch/clips \\\n"
              "#     --out outputs/eval_stretch"),
-    ("md", "## 5. Real-Time Detector Preview Video (Colab Headless Export)\n"
-           "Renders the exact live webcam overlay on `pilot01.mp4` so you can verify it before running "
-           "`--source 0` live on your laptop webcam."),
+    ("md", "## 5. Real-Time Detector Preview Video & Demo GIF Export (Headless)\n"
+           "Renders the live webcam HUD on `pilot01.mp4` and slices a lightweight GIF (`demo/detection.gif`) for README.md."),
     ("code", "!python vision/demo_realtime.py \\\n"
              "    --weights runs/seg/baseline_n/weights/best.pt \\\n"
              "    --source recordings/pilot/pilot01.mp4 \\\n"
              "    --save outputs/pilot/pilot01_realtime_demo.mp4 \\\n"
-             "    --no-gui"),
+             "    --no-gui\n"
+             "!mkdir -p demo && ffmpeg -y -loglevel error -ss 4 -t 5 -i outputs/pilot/pilot01_realtime_demo.mp4 "
+             "-vf \"fps=12,scale=640:-1:flags=lanczos\" demo/detection.gif && ls -lh demo/detection.gif"),
 ]
 
 nb = {
