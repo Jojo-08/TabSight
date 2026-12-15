@@ -102,16 +102,32 @@ def fit_grid_from_detections(detections, img_w: int, img_h: int, top_string: int
     med_width = float(np.median([o["width"] for o in obs]))
     inlier_tol = max(8.0, 0.38 * med_width)
 
+    # Nut-side anchor: when Zone1 (or Zone2) is clearly visible (no glare/occlusion),
+    # anchor RANSAC near the leftmost Zone1 cluster so duplicate shifted detections on
+    # Frets 7-15 cannot pull the fitted nut 2-4 frets to the right.
+    z1_lo = sorted(o["s_lo"] for o in obs if o["zone"] == 1)
+    z2_lo = sorted(o["s_lo"] for o in obs if o["zone"] == 2)
+    nut_anchor = None
+    if len(z1_lo) >= max(3, int(0.03 * len(obs))):
+        # Use lower half of Zone1 left edges to stay locked on the true leftmost Fret 1
+        nut_anchor = float(np.median(z1_lo[:max(3, len(z1_lo) // 2 + 1)]))
+    elif len(z2_lo) >= max(4, int(0.04 * len(obs))):
+        nut_anchor = float(np.median(z2_lo[:max(3, len(z2_lo) // 2 + 1)])) - 1.06 * med_width
+
     # 3. RANSAC fit of s(f) = s_nut + L * phi(f) using both left (z-1) and right (z) edges
     edge_phi = np.array([val for o in obs for val in (phi(o["zone"] - 1), phi(o["zone"]))])
     edge_s = np.array([val for o in obs for val in (o["s_lo"], o["s_hi"])])
-    edge_w = np.array([val for o in obs for val in (o["conf"], o["conf"])])
+    # Slightly up-weight Zone1-Zone5 edges so near-nut detections aren't outvoted by dense high frets
+    edge_w = np.array([val for o in obs for val in (
+        o["conf"] * (1.5 if o["zone"] <= 5 else 1.0),
+        o["conf"] * (1.5 if o["zone"] <= 5 else 1.0),
+    )])
 
     rng = np.random.RandomState(seed)
     distinct_idx = [i for i in range(len(edge_phi))]
     best_score = -1.0
     best_params = None
-    n_iter = min(600, max(150, len(edge_phi) * 2))
+    n_iter = min(800, max(200, len(edge_phi) * 2))
     for _ in range(n_iter):
         i, j = rng.choice(distinct_idx, size=2, replace=False)
         dphi = edge_phi[j] - edge_phi[i]
@@ -121,6 +137,8 @@ def fit_grid_from_detections(detections, img_w: int, img_h: int, top_string: int
         if not (0.25 * img_w <= L_cand <= 4.0 * img_w):  # sanity bound on guitar scale length in px
             continue
         snut_cand = edge_s[i] - L_cand * edge_phi[i]
+        if nut_anchor is not None and abs(snut_cand - nut_anchor) > 0.85 * med_width:
+            continue
         resid = np.abs(edge_s - (snut_cand + L_cand * edge_phi))
         score = float(edge_w[resid <= inlier_tol].sum())
         if score > best_score:

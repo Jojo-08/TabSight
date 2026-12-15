@@ -34,7 +34,7 @@ def ensure_model(path: Path):
     return path
 
 
-def pick_hand(result, w, h, want: str):
+def pick_hand(result, w, h, want: str, side: str = "left"):
     """Return (landmarks_px, label) of the fretting hand, or (None, None)."""
     hands = []
     for lms, hd in zip(result.hand_landmarks, result.handedness):
@@ -47,7 +47,18 @@ def pick_hand(result, w, h, want: str):
             if label == want:
                 return pts, label
         return None, None
-    # "any": take the hand whose fingertips are most spread along the neck (heuristic)
+    if side == "left":
+        # Pick the leftmost hand (headstock/fretting side) and reject a lone picking hand on the far right
+        cand = min(hands, key=lambda t: float(t[0][list(TIPS), 0].mean()))
+        if float(cand[0][list(TIPS), 0].mean()) > 0.65 * w:
+            return None, None
+        return cand
+    if side == "right":
+        cand = max(hands, key=lambda t: float(t[0][list(TIPS), 0].mean()))
+        if float(cand[0][list(TIPS), 0].mean()) < 0.35 * w:
+            return None, None
+        return cand
+    # "auto": take the hand whose fingertips are most spread along the neck
     return max(hands, key=lambda t: np.ptp(t[0][list(TIPS)], axis=0).sum())
 
 
@@ -60,6 +71,8 @@ def main():
     ap.add_argument("--fretting-hand", default="any", choices=["any", "Left", "Right"],
                     help="MediaPipe handedness label of the fretting hand. Labels assume a mirrored "
                          "(selfie) image, so on a normal camera they may be swapped - check the video.")
+    ap.add_argument("--fretting-side", default="left", choices=["left", "right", "auto"],
+                    help="Side of the image where the fretting hand/headstock sits (default 'left')")
     ap.add_argument("--min-conf", type=float, default=0.3)
     args = ap.parse_args()
 
@@ -93,7 +106,7 @@ def main():
                 labels_seen[hd[0].category_name] = labels_seen.get(hd[0].category_name, 0) + 1
                 for p in lms:
                     cv2.circle(frame, (int(p.x * w), int(p.y * h)), 2, (160, 160, 160), -1)
-            pts, label = pick_hand(res, w, h, args.fretting_hand)
+            pts, label = pick_hand(res, w, h, args.fretting_hand, side=args.fretting_side)
             if pts is not None:
                 tips = pts[list(TIPS)]
                 per_frame.append(tips)

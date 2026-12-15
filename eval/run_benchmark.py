@@ -160,6 +160,7 @@ def ensure_clip_features(video_path: Path, gt_path: Path, cache_dir: Path, args)
             sys.executable, ROOT / "vision" / "pilot_hands.py",
             "--input", video_path, "--notes", notes_csv, "--out", cache_dir,
             "--fretting-hand", args.fretting_hand,
+            "--fretting-side", args.fretting_side,
         ])
     if args.force or not grid_json.exists():
         if not args.weights:
@@ -257,6 +258,7 @@ def main():
     ap.add_argument("--max-fret", type=int, default=5, help="5 for core scope, 12 for stretch goal")
     ap.add_argument("--top-string", type=int, default=6, choices=[1, 6])
     ap.add_argument("--fretting-hand", default="any", choices=["any", "Left", "Right"])
+    ap.add_argument("--fretting-side", default="left", choices=["left", "right", "auto"])
     ap.add_argument("--trans-weight", type=float, default=1.0)
     ap.add_argument("--onset-delta", type=float, default=0.07)
     ap.add_argument("--min-rms-ratio", type=float, default=0.15)
