@@ -320,10 +320,18 @@ def main():
 
         p_aud, p_grd, p_vit, meta = decode_all(notes, ft_rows, grid, trans_weight=args.trans_weight,
                                                max_fret=args.max_fret)
-        # Save editable tab for every evaluated clip
+        # Save editable tab and per-note decoded CSV for every evaluated clip
         (cache_dir / f"{stem}_tab.txt").write_text(
             render_ascii_tab(stem, notes, p_vit, meta, decoder_name="viterbi"), encoding="utf-8"
         )
+        with open(cache_dir / f"{stem}_decoded.csv", "w", newline="", encoding="utf-8") as df:
+            dw = csv.writer(df)
+            dw.writerow(["note_index", "time_s", "note", "candidates", "audio_lowest", "greedy", "viterbi", "low_conf"])
+            for i_n, n_obj in enumerate(notes):
+                fmt_sf = lambda x: f"{x[0]}:{x[1]}" if x else ""  # noqa: E731
+                dw.writerow([i_n, f"{n_obj['time_s']:.3f}", n_obj["note"],
+                             " ".join(f"{s}:{fr}" for s, fr in n_obj["cands"]),
+                             fmt_sf(p_aud[i_n]), fmt_sf(p_grd[i_n]), fmt_sf(p_vit[i_n]), int(meta[i_n]["low_conf"])])
 
         st = score_clip(gt_sf, notes, p_aud, p_grd, p_vit, meta, max_fret=args.max_fret)
         grp = groups.get(stem, "default")

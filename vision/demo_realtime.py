@@ -1,4 +1,4 @@
-"""Real-time TabSight webcam & video detector demo (YOLOv8n-seg + RANSAC 12-TET + MediaPipe).
+"""Real-time TabSight webcam & audio-visual video detector demo.
 
 Tracks the guitar neck LIVE as you move/tilt while playing:
   - Runs YOLOv8n-seg every --yolo-every frames (default 3; use 5 on slower laptop CPUs)
@@ -6,8 +6,12 @@ Tracks the guitar neck LIVE as you move/tilt while playing:
     hand-occluded Zone1-Zone4 live).
   - Applies canonical EMA smoothing (--smooth, default 0.35) so the grid glides smoothly with
     guitar movement without jitter.
-  - Runs MediaPipe Hands every frame at full webcam FPS and maps fingertips (I, M, R, P)
-    onto live (string, fret) positions & musical note names.
+  - Runs MediaPipe Hands every frame at full FPS and maps fingertips (I, M, R, P) onto live
+    (string, fret) positions & musical note names.
+  - With --with-audio (or --decoded <clip>_decoded.csv) on a video file:
+      * Extracts audio onsets & pYIN pitches (or loads Viterbi-decoded notes)
+      * Renders a synchronized live 6-string ASCII guitar tab strip as notes are plucked
+      * Automatically muxes the original guitar audio track into the saved --save .mp4 via ffmpeg!
 
 Interactive hotkeys (webcam / GUI mode):
   l : toggle LIVE TRACKING <-> LOCKED grid
@@ -21,12 +25,17 @@ Interactive hotkeys (webcam / GUI mode):
 Usage (live webcam on laptop):
   python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt --source 0 --mirror --yolo-every 5
 
-Usage (render preview video on Colab, headless):
+Usage (audio-visual demo video export on Colab, headless):
   python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt \
-      --source recordings/pilot/pilot01.mp4 --save outputs/pilot/pilot01_realtime_demo.mp4 --no-gui
+      --source recordings/stretch/stretch01.mp4 --max-fret 12 --yolo-every 2 --with-audio \
+      --save outputs/eval_stretch/stretch01_clean_realtime.mp4 --no-gui
 """
 import argparse
+import csv
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -37,6 +46,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fusion.candidates import STANDARD_TUNING, midi_to_name  # noqa: E402
+from fusion.decode_tab import emission_costs  # noqa: E402
 from vision.fretboard_grid import draw_grid_overlay, fit_grid_from_detections, parse_zone_num  # noqa: E402
 from vision.pilot_hands import TIPS, ensure_model, pick_hand  # noqa: E402
 
@@ -46,6 +56,7 @@ FINGER_COLORS = {
     "R": (0, 180, 255),
     "P": (255, 80, 255),
 }
+STRING_LABELS = {1: "e", 2: "B", 3: "G", 4: "D", 5: "A", 6: "E"}
 
 
 def canonicalize_grid(grid: dict) -> dict:
@@ -153,7 +164,6 @@ def blend_grids(prev_grid: dict, new_grid: dict, alpha: float = 0.35, img_w: int
     c_prev = canonicalize_grid(prev_grid)
     c_new = canonicalize_grid(new_grid)
 
-    # Sanity guards: reject wild scale jumps, direction flips, or nut teleports
     scale_ratio = c_new["scale_length_px"] / max(1.0, c_prev["scale_length_px"])
     nut_jump = float(np.linalg.norm(c_new["nut_xy"] - c_prev["nut_xy"]))
     if not (0.75 <= scale_ratio <= 1.33) or nut_jump > 0.25 * img_w or float(np.dot(c_prev["u"], c_new["u"])) < 0.7:
@@ -219,12 +229,103 @@ def map_fingertips_to_cells(tips_px, grid: dict, max_fret: int = 5):
     return active
 
 
+def load_audio_events(source_str: str, decoded_path, max_fret: int):
+    """Load pre-decoded Viterbi CSV or run pilot_audio.py on video source to get timed note events."""
+    events = []
+    if decoded_path and Path(decoded_path).exists():
+        with open(decoded_path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                sf = None
+                if r.get("viterbi"):
+                    s, fr = r["viterbi"].split(":")
+                    sf = (int(s), int(fr))
+                cands = [tuple(int(x) for x in tok.split(":")) for tok in r.get("candidates", "").split() if ":" in tok]
+                events.append({
+                    "time_s": float(r["time_s"]),
+                    "note": r["note"],
+                    "cands": cands,
+                    "sf": sf,
+                    "low_conf": bool(int(r.get("low_conf", 0))),
+                    "source": "Viterbi",
+                })
+        return events
+
+    src_p = Path(source_str)
+    if not src_p.exists():
+        return []
+    tmp_dir = Path(tempfile.gettempdir()) / "tabsight_demo_audio"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        sys.executable, str(ROOT / "audio" / "pilot_audio.py"),
+        "--input", str(src_p), "--out", str(tmp_dir), "--max-fret", str(max_fret),
+    ], check=True)
+    notes_csv = tmp_dir / f"{src_p.stem}_notes.csv"
+    with open(notes_csv, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            cands = [tuple(int(x) for x in tok.split(":")) for tok in r.get("candidates", "").split() if ":" in tok]
+            conf = float(r.get("confidence", 0.0))
+            events.append({
+                "time_s": float(r["time_s"]),
+                "note": r["note"],
+                "cands": cands,
+                "sf": None,  # resolved live against fingertips when onset fires
+                "low_conf": conf < 0.45 or not cands,
+                "source": "Audio+Vision",
+            })
+    return events
+
+
+def mux_audio(silent_mp4: Path, orig_video: Path):
+    """Mux original audio track from orig_video into silent_mp4 in-place using ffmpeg."""
+    if not shutil.which("ffmpeg") or not orig_video.exists():
+        return
+    tmp_out = silent_mp4.with_name(silent_mp4.stem + "_mux.mp4")
+    res = subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(silent_mp4), "-i", str(orig_video),
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c:v", "copy", "-c:a", "aac", "-shortest", str(tmp_out),
+    ])
+    if res.returncode == 0 and tmp_out.exists():
+        shutil.move(str(tmp_out), str(silent_mp4))
+        print(f"Muxed original audio track -> {silent_mp4}")
+
+
+def draw_live_tab_panel(frame, tab_history):
+    """Draw a live rolling 6-string ASCII guitar tab bar at the bottom of the video."""
+    h, w = frame.shape[:2]
+    panel_h = 132
+    y0 = h - panel_h - 26
+    bar = frame.copy()
+    cv2.rectangle(bar, (0, y0), (w, h - 26), (16, 18, 24), -1)
+    cv2.addWeighted(bar, 0.80, frame, 0.20, 0, frame)
+
+    recent = list(tab_history)[-16:]
+    board = {s: [f"{STRING_LABELS[s]}|-"] for s in range(1, 7)}
+    for ev in recent:
+        sf = ev["sf"]
+        tok = f"{sf[1]}{'?' if ev['low_conf'] else ''}" if sf else "x"
+        col_w = 4
+        for s in range(1, 7):
+            if sf is not None and sf[0] == s:
+                board[s].append(tok.ljust(col_w, "-"))
+            else:
+                board[s].append("-" * col_w)
+    cv2.putText(frame, "Live Audio+Vision Tab:", (14, y0 + 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 220, 255), 1, cv2.LINE_AA)
+    for row_i, s in enumerate(range(1, 7)):
+        line = "".join(board[s]) + "|"
+        cv2.putText(frame, line, (14, y0 + 38 + row_i * 17),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 240, 245), 1, cv2.LINE_AA)
+    return frame
+
+
 def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret: int,
-             active_cells, show_yolo: bool, top_string: int):
+             active_cells, show_yolo: bool, top_string: int, last_audio_ev=None, tab_history=None):
     h, w = frame.shape[:2]
     bar = frame.copy()
-    cv2.rectangle(bar, (0, 0), (w, 66), (18, 20, 26), -1)
-    cv2.addWeighted(bar, 0.72, frame, 0.28, 0, frame)
+    cv2.rectangle(bar, (0, 0), (w, 72), (18, 20, 26), -1)
+    cv2.addWeighted(bar, 0.75, frame, 0.25, 0, frame)
 
     if not calibrated:
         status, col = "SEARCHING FOR FRETBOARD...", (0, 200, 255)
@@ -234,9 +335,16 @@ def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret
         status, col = f"GRID LOCKED (Frets 0-{max_fret})", (255, 220, 80)
 
     cv2.putText(frame, f"TabSight | {status} | {fps_val:4.1f} FPS", (14, 26),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.68, col, 2, cv2.LINE_AA)
+                cv2.FONT_HERSHEY_SIMPLEX, 0.66, col, 2, cv2.LINE_AA)
 
-    if active_cells:
+    if last_audio_ev is not None:
+        sf = last_audio_ev["sf"]
+        sf_txt = f"S{sf[0]}:F{sf[1]}" if sf else "?"
+        flag = " [LOW CONF ?]" if last_audio_ev["low_conf"] else ""
+        a_col = (0, 210, 255) if last_audio_ev["low_conf"] else (90, 255, 160)
+        line2 = f"Audio Pluck [{last_audio_ev['source']}]: {last_audio_ev['note']} -> {sf_txt}{flag}"
+        cv2.putText(frame, line2, (14, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.62, a_col, 2, cv2.LINE_AA)
+    elif active_cells:
         by_str = {}
         for fn, s_num, fr, _ in active_cells:
             if s_num not in by_str or fr > by_str[s_num][1]:
@@ -245,10 +353,14 @@ def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret
             f"{fn}: S{s_num}:F{fr} ({midi_to_name(STANDARD_TUNING[s_num] + fr)})"
             for s_num, (fn, fr) in sorted(by_str.items(), reverse=True)
         ]
-        line2 = "Active: " + "  |  ".join(chips)
+        cv2.putText(frame, "Fingers: " + "  |  ".join(chips), (14, 56),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.56, (240, 240, 240), 1, cv2.LINE_AA)
     else:
-        line2 = "Active: Open / No fingers on fretboard"
-    cv2.putText(frame, line2, (14, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 240, 240), 1, cv2.LINE_AA)
+        cv2.putText(frame, "Fingers: Open / Waiting for note...", (14, 56),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.56, (210, 210, 210), 1, cv2.LINE_AA)
+
+    if tab_history is not None:
+        frame = draw_live_tab_panel(frame, tab_history)
 
     hint = (f"[l] track:{'LIVE' if live_track else 'LOCK'}  [r] reset  "
             f"[y] yolo:{'ON' if show_yolo else 'OFF'}  [f] 0-{max_fret}  [s] top:S{top_string}  [m] mirror  [q] quit")
@@ -270,6 +382,11 @@ def main():
     ap.add_argument("--max-fret", type=int, default=5, choices=[5, 12])
     ap.add_argument("--top-string", type=int, default=6, choices=[1, 6])
     ap.add_argument("--fretting-hand", default="any", choices=["any", "Left", "Right"])
+    ap.add_argument("--fretting-side", default="left", choices=["left", "right", "auto"])
+    ap.add_argument("--with-audio", action="store_true",
+                    help="Process video audio (onsets + pYIN pitch), draw live 6-string tab, and mux audio into --save")
+    ap.add_argument("--decoded", default=None,
+                    help="Optional <clip>_decoded.csv from run_benchmark/decode_tab to sync Viterbi tab with video")
     ap.add_argument("--mirror", action="store_true", help="Horizontally flip frames (useful for raw webcams)")
     ap.add_argument("--show-yolo", action="store_true", help="Overlay live YOLO masks alongside grid")
     ap.add_argument("--locked", action="store_true", help="Start with grid locked after first fit")
@@ -281,6 +398,12 @@ def main():
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision as mp_vision
     from ultralytics import YOLO
+
+    is_video_file = not args.source.isdigit()
+    audio_events = []
+    if is_video_file and (args.with_audio or args.decoded):
+        audio_events = load_audio_events(args.source, args.decoded, args.max_fret)
+        print(f"Loaded {len(audio_events)} timed audio events for synchronized tab rendering.")
 
     src = int(args.source) if args.source.isdigit() else args.source
     cap = cv2.VideoCapture(src)
@@ -307,7 +430,7 @@ def main():
     )
 
     grid = None
-    recent_dets = deque(maxlen=3)  # short rolling window (3 YOLO frames) stabilizes RANSAC while staying responsive
+    recent_dets = deque(maxlen=3)
     live_track = not args.locked
     max_fret = args.max_fret
     top_string = args.top_string
@@ -315,6 +438,10 @@ def main():
     show_yolo = args.show_yolo
     fps_hist = deque(maxlen=20)
     frame_idx = 0
+    next_ev_idx = 0
+    last_audio_ev = None
+    last_audio_t = -99.0
+    tab_history = [] if audio_events else None
     t_prev = time.perf_counter()
 
     with mp_vision.HandLandmarker.create_from_options(mp_opts) as hand_lm:
@@ -325,7 +452,9 @@ def main():
             if mirror:
                 frame = cv2.flip(frame, 1)
 
+            t_s = frame_idx / max(1.0, fps_in)
             vis = frame.copy()
+
             # 1. Live YOLO update every --yolo-every frames (or every frame until first lock)
             run_yolo = (grid is None) or show_yolo or (live_track and frame_idx % max(1, args.yolo_every) == 0)
             if run_yolo:
@@ -356,32 +485,54 @@ def main():
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             ts_ms = int(frame_idx * 1000 / max(1.0, fps_in))
             mp_res = hand_lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts_ms)
-            pts, _ = pick_hand(mp_res, w, h, args.fretting_hand)
+            pts, _ = pick_hand(mp_res, w, h, args.fretting_hand, side=args.fretting_side)
+            tips = pts[list(TIPS)] if pts is not None else None
+
+            # 3. Trigger synchronized audio note events (resolve with live grid+tips if not pre-decoded)
+            while next_ev_idx < len(audio_events) and t_s >= audio_events[next_ev_idx]["time_s"] + 0.04:
+                ev = audio_events[next_ev_idx]
+                if ev["sf"] is None and ev["cands"]:
+                    if grid is not None and tips is not None:
+                        rel = tips - np.array(grid["origin"], dtype=float)
+                        tips_st = np.stack([rel @ np.array(grid["u"]), rel @ np.array(grid["v"])], axis=1)
+                        em = emission_costs(ev["cands"], tips_st, grid, max_fret=max_fret)
+                        ev["sf"] = min(ev["cands"], key=lambda c: (em[c], c[1]))
+                    else:
+                        ev["sf"] = min(ev["cands"], key=lambda c: (c[1], c[0]))
+                last_audio_ev = ev
+                last_audio_t = t_s
+                tab_history.append(ev)
+                next_ev_idx += 1
 
             active_cells = []
             if grid is not None:
                 hl = []
-                if pts is not None:
-                    tips = pts[list(TIPS)]
+                if tips is not None:
                     active_cells = map_fingertips_to_cells(tips, grid, max_fret=max_fret)
                     for fn, s_num, fr, _ in active_cells:
                         note_lbl = f"{fn} {midi_to_name(STANDARD_TUNING[s_num] + fr)}"
                         hl.append((s_num, fr, FINGER_COLORS[fn], note_lbl))
+                # Highlight the recently plucked audio+vision note strongly for 0.6s
+                if last_audio_ev is not None and (t_s - last_audio_t) <= 0.65 and last_audio_ev["sf"] is not None:
+                    s_hit, f_hit = last_audio_ev["sf"]
+                    c_hit = (0, 210, 255) if last_audio_ev["low_conf"] else (0, 255, 0)
+                    hl.append((s_hit, f_hit, c_hit, f"PLUCK {last_audio_ev['note']}"))
                 vis = draw_grid_overlay(vis, grid, highlight=hl)
 
-            if pts is not None:
-                tips = pts[list(TIPS)]
+            if tips is not None:
                 for (x, y), fn in zip(tips, ("I", "M", "R", "P")):
                     cv2.circle(vis, (int(x), int(y)), 6, FINGER_COLORS[fn], -1, cv2.LINE_AA)
                     cv2.putText(vis, fn, (int(x) + 7, int(y) - 6),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, FINGER_COLORS[fn], 2, cv2.LINE_AA)
 
-            # 3. FPS + HUD
+            # 4. FPS + HUD + live audio tab bar
             now = time.perf_counter()
             fps_hist.append(1.0 / max(1e-4, now - t_prev))
             t_prev = now
+            show_ev = last_audio_ev if (last_audio_ev is not None and (t_s - last_audio_t) <= 0.9) else None
             vis = draw_hud(vis, float(np.mean(fps_hist)), grid is not None, live_track,
-                           max_fret, active_cells, show_yolo, top_string)
+                           max_fret, active_cells, show_yolo, top_string,
+                           last_audio_ev=show_ev, tab_history=tab_history)
 
             if writer is not None:
                 writer.write(vis)
@@ -413,6 +564,8 @@ def main():
     cap.release()
     if writer is not None:
         writer.release()
+        if is_video_file and (args.with_audio or args.decoded):
+            mux_audio(Path(args.save), Path(args.source))
         print(f"Saved real-time demo video -> {args.save}")
     if not args.no_gui:
         cv2.destroyAllWindows()
