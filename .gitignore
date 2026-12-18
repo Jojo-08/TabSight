@@ -9,3 +9,7 @@ outputs/
 *.pt
 __pycache__/
 .ipynb_checkpoints/
+*.wav
+*.tmp
+.DS_Store
+Thumbs.db
