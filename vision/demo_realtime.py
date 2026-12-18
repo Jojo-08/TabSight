@@ -8,6 +8,10 @@ Tracks the guitar neck LIVE as you move/tilt while playing:
     guitar movement without jitter.
   - Runs MediaPipe Hands every frame at full FPS and maps fingertips (I, M, R, P) onto live
     (string, fret) positions & musical note names.
+  - With --live-mic (webcam --source 0):
+      * Captures live microphone audio (sounddevice), detects note attacks + pitch (librosa YIN)
+      * Fuses pitch candidates with live grid + MediaPipe fingertips (1-step Markov transition)
+      * Renders a real-time rolling 6-string ASCII guitar tab bar and saves editable tabs ([w])
   - With --with-audio (or --decoded <clip>_decoded.csv) on a video file:
       * Extracts audio onsets & pYIN pitches (or loads Viterbi-decoded notes)
       * Renders a synchronized live 6-string ASCII guitar tab strip as notes are plucked
@@ -20,9 +24,15 @@ Interactive hotkeys (webcam / GUI mode):
   f : toggle fret scope (0-5 core <-> 0-12 stretch)
   s : toggle top string (6 Low-E <-> 1 High-e)
   m : toggle horizontal mirror
+  c : clear live generated tab (when --live-mic is active)
+  w : save current live tab to editable .txt file
+  [ / ] : decrease / increase live mic onset threshold
   q : quit
 
-Usage (live webcam on laptop):
+Usage (live webcam + live mic tab generation on laptop):
+  python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt --source 0 --mirror --yolo-every 5 --live-mic
+
+Usage (live webcam vision-only on laptop):
   python vision/demo_realtime.py --weights runs/seg/baseline_n/weights/best.pt --source 0 --mirror --yolo-every 5
 
 Usage (audio-visual demo video export on Colab, headless):
@@ -32,11 +42,15 @@ Usage (audio-visual demo video export on Colab, headless):
 """
 import argparse
 import csv
+import datetime
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import wave
 from collections import deque
 from pathlib import Path
 
@@ -45,8 +59,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from fusion.candidates import STANDARD_TUNING, midi_to_name  # noqa: E402
-from fusion.decode_tab import emission_costs  # noqa: E402
+from fusion.candidates import STANDARD_TUNING, candidates_for_midi, midi_to_name  # noqa: E402
+from fusion.decode_tab import emission_costs, render_ascii_tab, transition_cost  # noqa: E402
 from vision.fretboard_grid import draw_grid_overlay, fit_grid_from_detections, parse_zone_num  # noqa: E402
 from vision.pilot_hands import TIPS, ensure_model, pick_hand  # noqa: E402
 
@@ -275,6 +289,175 @@ def load_audio_events(source_str: str, decoded_path, max_fret: int):
     return events
 
 
+def list_mic_devices():
+    """Print available audio input devices via sounddevice."""
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise SystemExit("Live microphone mode requires sounddevice. Install it with: pip install sounddevice")
+    print("Available microphone / audio input devices:")
+    for idx, dev in enumerate(sd.query_devices()):
+        if dev.get("max_input_channels", 0) > 0:
+            print(f"  [{idx}] {dev['name']} (ch={dev['max_input_channels']}, sr={int(dev['default_samplerate'])})")
+
+
+class LiveMicListener:
+    """Non-blocking real-time microphone listener for guitar onset + sustain window capture."""
+
+    def __init__(self, sr: int = 22050, blocksize: int = 512, thresh: float = 0.025,
+                 min_gap_s: float = 0.20, device=None, record_wav_path=None):
+        self.sr = sr
+        self.blocksize = blocksize
+        self.thresh = thresh
+        self.min_gap_s = min_gap_s
+        self.device = device
+        self.record_wav_path = Path(record_wav_path) if record_wav_path else None
+
+        self.ring = deque(maxlen=int(0.40 * sr))
+        self.level = 0.0
+        self.event_queue = queue.Queue()
+        self.recorded_chunks = [] if self.record_wav_path else None
+
+        self._prev_rms = 0.0
+        self._bg_rms = 0.005
+        self._last_onset_t = -10.0
+        self._pending_samples_left = 0
+        self._t0 = None
+        self._stream = None
+        self._lock = threading.Lock()
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        chunk = np.asarray(indata[:, 0], dtype=np.float32).copy()
+        with self._lock:
+            self.ring.extend(chunk.tolist())
+            if self.recorded_chunks is not None:
+                self.recorded_chunks.append(chunk)
+
+        rms = float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0
+        self.level = 0.65 * self.level + 0.35 * rms
+        now = time.perf_counter() - self._t0 if self._t0 is not None else 0.0
+
+        if (self._pending_samples_left <= 0
+                and (now - self._last_onset_t) >= self.min_gap_s
+                and rms >= self.thresh
+                and (rms >= 1.8 * self._prev_rms or rms >= 2.2 * self._bg_rms)):
+            self._pending_samples_left = int(0.095 * self.sr)
+            self._last_onset_t = now
+        elif self._pending_samples_left > 0:
+            self._pending_samples_left -= len(chunk)
+            if self._pending_samples_left <= 0:
+                with self._lock:
+                    buf = list(self.ring)[-2048:]
+                if len(buf) >= 1024:
+                    self.event_queue.put((self._last_onset_t, np.array(buf, dtype=np.float32)))
+
+        if rms < self.thresh:
+            self._bg_rms = 0.95 * self._bg_rms + 0.05 * rms
+        self._prev_rms = rms
+
+    def start(self):
+        try:
+            import sounddevice as sd
+        except ImportError:
+            raise SystemExit("Live microphone mode requires sounddevice. Install it with: pip install sounddevice")
+        self._t0 = time.perf_counter()
+        self._stream = sd.InputStream(
+            samplerate=self.sr,
+            channels=1,
+            dtype="float32",
+            blocksize=self.blocksize,
+            device=self.device,
+            callback=self._audio_callback,
+        )
+        self._stream.start()
+        return self
+
+    def stop(self):
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        if self.record_wav_path and self.recorded_chunks:
+            with self._lock:
+                audio = np.concatenate(self.recorded_chunks)
+            pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+            self.record_wav_path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(self.record_wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(self.sr)
+                wf.writeframes(pcm.tobytes())
+
+
+_LIBROSA = None
+
+
+def estimate_pitch_event(samples: np.ndarray, sr: int, max_fret: int, t_s: float):
+    """Estimate pitch from a ~93ms sustain window using librosa YIN and return candidate event dict."""
+    global _LIBROSA
+    if _LIBROSA is None:
+        import librosa
+        _LIBROSA = librosa
+    librosa = _LIBROSA
+
+    f0 = librosa.yin(samples, fmin=73.4, fmax=1318.5, sr=sr, frame_length=len(samples), hop_length=512)
+    valid = f0[(f0 >= 73.4) & (f0 <= 1318.5) & np.isfinite(f0)]
+    if len(valid) == 0:
+        return None
+    hz = float(np.median(valid))
+    midi = int(round(float(librosa.hz_to_midi(hz))))
+    if not (STANDARD_TUNING[6] <= midi <= STANDARD_TUNING[1] + max_fret):
+        return None
+    cands = candidates_for_midi(midi, max_fret=max_fret)
+    if not cands:
+        return None
+    return {
+        "time_s": float(t_s),
+        "midi": midi,
+        "note": midi_to_name(midi),
+        "audio_conf": 0.85,
+        "cands": cands,
+        "sf": None,
+        "low_conf": False,
+        "has_hand": False,
+        "ranked": list(cands[:2]),
+        "margin": 99.0,
+        "source": "LiveMic",
+    }
+
+
+def save_live_tab(tab_history, out_path: Path):
+    """Write live-generated tab events into a standard editable ASCII tab file."""
+    if not tab_history:
+        return None
+    notes = [
+        {
+            "time_s": ev["time_s"],
+            "note": ev["note"],
+            "cands": ev["cands"],
+            "audio_conf": ev.get("audio_conf", 0.85),
+        }
+        for ev in tab_history
+    ]
+    preds = [ev["sf"] for ev in tab_history]
+    meta = [
+        {
+            "low_conf": ev.get("low_conf", False),
+            "has_hand": ev.get("has_hand", ev.get("sf") is not None),
+            "ranked": ev.get("ranked", list(ev.get("cands", [])[:2])),
+            "margin": ev.get("margin", 99.0),
+        }
+        for ev in tab_history
+    ]
+    txt = render_ascii_tab("live_webcam", notes, preds, meta, decoder_name="live_av")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(txt, encoding="utf-8")
+    return out_path
+
+
 def mux_audio(silent_mp4: Path, orig_video: Path):
     """Mux original audio track from orig_video into silent_mp4 in-place using ffmpeg."""
     if not shutil.which("ffmpeg") or not orig_video.exists():
@@ -321,7 +504,8 @@ def draw_live_tab_panel(frame, tab_history):
 
 
 def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret: int,
-             active_cells, show_yolo: bool, top_string: int, last_audio_ev=None, tab_history=None):
+             active_cells, show_yolo: bool, top_string: int, last_audio_ev=None, tab_history=None,
+             mic_level=None, mic_thresh=None):
     h, w = frame.shape[:2]
     bar = frame.copy()
     cv2.rectangle(bar, (0, 0), (w, 72), (18, 20, 26), -1)
@@ -336,6 +520,18 @@ def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret
 
     cv2.putText(frame, f"TabSight | {status} | {fps_val:4.1f} FPS", (14, 26),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.66, col, 2, cv2.LINE_AA)
+
+    if mic_level is not None and mic_thresh is not None and w >= 640:
+        bx, by, bw, bh = w - 225, 14, 210, 14
+        cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (45, 50, 62), -1)
+        lvl_w = int(np.clip(mic_level / 0.15, 0.0, 1.0) * bw)
+        bar_col = (80, 255, 140) if mic_level >= mic_thresh else (120, 180, 230)
+        if lvl_w > 0:
+            cv2.rectangle(frame, (bx, by), (bx + lvl_w, by + bh), bar_col, -1)
+        thr_x = bx + int(np.clip(mic_thresh / 0.15, 0.0, 1.0) * bw)
+        cv2.line(frame, (thr_x, by - 3), (thr_x, by + bh + 3), (0, 210, 255), 2)
+        cv2.putText(frame, f"MIC thr={mic_thresh:.3f}", (bx, by + bh + 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 210, 225), 1, cv2.LINE_AA)
 
     if last_audio_ev is not None:
         sf = last_audio_ev["sf"]
@@ -362,16 +558,19 @@ def draw_hud(frame, fps_val: float, calibrated: bool, live_track: bool, max_fret
     if tab_history is not None:
         frame = draw_live_tab_panel(frame, tab_history)
 
-    hint = (f"[l] track:{'LIVE' if live_track else 'LOCK'}  [r] reset  "
-            f"[y] yolo:{'ON' if show_yolo else 'OFF'}  [f] 0-{max_fret}  [s] top:S{top_string}  [m] mirror  [q] quit")
+    hint = (f"[l] {'LIVE' if live_track else 'LOCK'}  [r] reset  "
+            f"[y] yolo:{'ON' if show_yolo else 'OFF'}  [f] 0-{max_fret}  [s] top:S{top_string}  [m] mirror")
+    if mic_thresh is not None:
+        hint += "  [c] clear  [w] save tab  [[/]] mic"
+    hint += "  [q] quit"
     cv2.rectangle(frame, (0, h - 26), (w, h), (18, 20, 26), -1)
-    cv2.putText(frame, hint, (12, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (185, 195, 210), 1, cv2.LINE_AA)
+    cv2.putText(frame, hint, (12, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (185, 195, 210), 1, cv2.LINE_AA)
     return frame
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--weights", required=True, help="Trained YOLOv8-seg best.pt")
+    ap.add_argument("--weights", default=None, help="Trained YOLOv8-seg best.pt")
     ap.add_argument("--source", default="0", help="Webcam index ('0') or path to video file")
     ap.add_argument("--model", default="models/hand_landmarker.task", help="MediaPipe hand model path")
     ap.add_argument("--yolo-every", type=int, default=3,
@@ -384,9 +583,19 @@ def main():
     ap.add_argument("--fretting-hand", default="any", choices=["any", "Left", "Right"])
     ap.add_argument("--fretting-side", default="left", choices=["left", "right", "auto"])
     ap.add_argument("--with-audio", action="store_true",
-                    help="Process video audio (onsets + pYIN pitch), draw live 6-string tab, and mux audio into --save")
+                    help="Process video audio (or live mic on webcam), draw live 6-string tab, and mux audio into --save")
     ap.add_argument("--decoded", default=None,
                     help="Optional <clip>_decoded.csv from run_benchmark/decode_tab to sync Viterbi tab with video")
+    ap.add_argument("--live-mic", action="store_true",
+                    help="Capture live microphone audio, detect pitches online, and generate live rolling 6-string tab")
+    ap.add_argument("--mic-thresh", type=float, default=0.025,
+                    help="RMS onset sensitivity threshold for live mic mode")
+    ap.add_argument("--mic-device", type=int, default=None,
+                    help="Optional sounddevice input device index (see --list-mics)")
+    ap.add_argument("--list-mics", action="store_true",
+                    help="List available microphone input devices and exit")
+    ap.add_argument("--save-tab", default=None,
+                    help="Optional .txt path to export generated editable ASCII tab on exit")
     ap.add_argument("--mirror", action="store_true", help="Horizontally flip frames (useful for raw webcams)")
     ap.add_argument("--show-yolo", action="store_true", help="Overlay live YOLO masks alongside grid")
     ap.add_argument("--locked", action="store_true", help="Start with grid locked after first fit")
@@ -394,12 +603,19 @@ def main():
     ap.add_argument("--no-gui", action="store_true", help="Headless mode (for Colab video export)")
     args = ap.parse_args()
 
+    if args.list_mics:
+        list_mic_devices()
+        return
+    if not args.weights:
+        ap.error("--weights is required unless --list-mics is specified")
+
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision as mp_vision
     from ultralytics import YOLO
 
     is_video_file = not args.source.isdigit()
+    use_live_mic = (not is_video_file) and (args.live_mic or args.with_audio)
     audio_events = []
     if is_video_file and (args.with_audio or args.decoded):
         audio_events = load_audio_events(args.source, args.decoded, args.max_fret)
@@ -429,6 +645,17 @@ def main():
         min_tracking_confidence=0.3,
     )
 
+    mic = None
+    mic_wav_path = None
+    if use_live_mic:
+        if args.save:
+            mic_wav_path = Path(tempfile.gettempdir()) / f"tabsight_live_mic_{int(time.time())}.wav"
+        mic = LiveMicListener(
+            sr=22050, blocksize=512, thresh=args.mic_thresh,
+            device=args.mic_device, record_wav_path=mic_wav_path,
+        ).start()
+        print(f"Live microphone listening enabled (thresh={args.mic_thresh:.3f}, '[' / ']' adjusts sensitivity).")
+
     grid = None
     recent_dets = deque(maxlen=3)
     live_track = not args.locked
@@ -441,134 +668,213 @@ def main():
     next_ev_idx = 0
     last_audio_ev = None
     last_audio_t = -99.0
-    tab_history = [] if audio_events else None
+    tab_history = [] if (audio_events or use_live_mic) else None
+    prev_sf = None
+    prev_anchor = 0.0
+    prev_t = -99.0
     t_prev = time.perf_counter()
 
-    with mp_vision.HandLandmarker.create_from_options(mp_opts) as hand_lm:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if mirror:
-                frame = cv2.flip(frame, 1)
-
-            t_s = frame_idx / max(1.0, fps_in)
-            vis = frame.copy()
-
-            # 1. Live YOLO update every --yolo-every frames (or every frame until first lock)
-            run_yolo = (grid is None) or show_yolo or (live_track and frame_idx % max(1, args.yolo_every) == 0)
-            if run_yolo:
-                res = yolo.predict(frame, conf=args.conf, verbose=False)[0]
-                if show_yolo:
-                    vis = res.plot()
-                if grid is None or live_track:
-                    frame_dets = []
-                    if res.masks is not None and res.boxes is not None:
-                        for poly, cls_id, conf in zip(
-                            res.masks.xy, res.boxes.cls.int().tolist(), res.boxes.conf.tolist()
-                        ):
-                            z = parse_zone_num(names[cls_id])
-                            if z is not None and 1 <= z <= 12 and len(poly) >= 3:
-                                frame_dets.append({"zone": z, "conf": float(conf), "poly": np.asarray(poly, float)})
-                    if frame_dets:
-                        recent_dets.append(frame_dets)
-                        pooled = [d for batch in recent_dets for d in batch]
-                        if len(pooled) >= 4:
-                            try:
-                                cand = fit_grid_from_detections(pooled, w, h, top_string=top_string)
-                                if cand["inlier_detections"] >= 3:
-                                    grid = blend_grids(grid, cand, alpha=args.smooth, img_w=w)
-                            except ValueError:
-                                pass
-
-            # 2. MediaPipe hand tracking (every frame)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            ts_ms = int(frame_idx * 1000 / max(1.0, fps_in))
-            mp_res = hand_lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts_ms)
-            pts, _ = pick_hand(mp_res, w, h, args.fretting_hand, side=args.fretting_side)
-            tips = pts[list(TIPS)] if pts is not None else None
-
-            # 3. Trigger synchronized audio note events (resolve with live grid+tips if not pre-decoded)
-            while next_ev_idx < len(audio_events) and t_s >= audio_events[next_ev_idx]["time_s"] + 0.04:
-                ev = audio_events[next_ev_idx]
-                if ev["sf"] is None and ev["cands"]:
-                    if grid is not None and tips is not None:
-                        rel = tips - np.array(grid["origin"], dtype=float)
-                        tips_st = np.stack([rel @ np.array(grid["u"]), rel @ np.array(grid["v"])], axis=1)
-                        em = emission_costs(ev["cands"], tips_st, grid, max_fret=max_fret)
-                        ev["sf"] = min(ev["cands"], key=lambda c: (em[c], c[1]))
-                    else:
-                        ev["sf"] = min(ev["cands"], key=lambda c: (c[1], c[0]))
-                last_audio_ev = ev
-                last_audio_t = t_s
-                tab_history.append(ev)
-                next_ev_idx += 1
-
-            active_cells = []
-            if grid is not None:
-                hl = []
-                if tips is not None:
-                    active_cells = map_fingertips_to_cells(tips, grid, max_fret=max_fret)
-                    for fn, s_num, fr, _ in active_cells:
-                        note_lbl = f"{fn} {midi_to_name(STANDARD_TUNING[s_num] + fr)}"
-                        hl.append((s_num, fr, FINGER_COLORS[fn], note_lbl))
-                # Highlight the recently plucked audio+vision note strongly for 0.6s
-                if last_audio_ev is not None and (t_s - last_audio_t) <= 0.65 and last_audio_ev["sf"] is not None:
-                    s_hit, f_hit = last_audio_ev["sf"]
-                    c_hit = (0, 210, 255) if last_audio_ev["low_conf"] else (0, 255, 0)
-                    hl.append((s_hit, f_hit, c_hit, f"PLUCK {last_audio_ev['note']}"))
-                vis = draw_grid_overlay(vis, grid, highlight=hl)
-
-            if tips is not None:
-                for (x, y), fn in zip(tips, ("I", "M", "R", "P")):
-                    cv2.circle(vis, (int(x), int(y)), 6, FINGER_COLORS[fn], -1, cv2.LINE_AA)
-                    cv2.putText(vis, fn, (int(x) + 7, int(y) - 6),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, FINGER_COLORS[fn], 2, cv2.LINE_AA)
-
-            # 4. FPS + HUD + live audio tab bar
-            now = time.perf_counter()
-            fps_hist.append(1.0 / max(1e-4, now - t_prev))
-            t_prev = now
-            show_ev = last_audio_ev if (last_audio_ev is not None and (t_s - last_audio_t) <= 0.9) else None
-            vis = draw_hud(vis, float(np.mean(fps_hist)), grid is not None, live_track,
-                           max_fret, active_cells, show_yolo, top_string,
-                           last_audio_ev=show_ev, tab_history=tab_history)
-
-            if writer is not None:
-                writer.write(vis)
-            if not args.no_gui:
-                cv2.imshow("TabSight Real-Time Detector", vis)
-                key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+    try:
+        with mp_vision.HandLandmarker.create_from_options(mp_opts) as hand_lm:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
                     break
-                elif key == ord("l"):
-                    live_track = not live_track
-                elif key == ord("r"):
-                    grid = None
-                    recent_dets.clear()
-                    live_track = True
-                elif key == ord("y"):
-                    show_yolo = not show_yolo
-                elif key == ord("f"):
-                    max_fret = 12 if max_fret == 5 else 5
-                elif key == ord("s"):
-                    top_string = 1 if top_string == 6 else 6
-                    if grid is not None:
-                        c = canonicalize_grid(grid)
-                        c["top_string"] = top_string
-                        grid = rebuild_grid(c)
-                elif key == ord("m"):
-                    mirror = not mirror
-            frame_idx += 1
+                if mirror:
+                    frame = cv2.flip(frame, 1)
 
-    cap.release()
-    if writer is not None:
-        writer.release()
-        if is_video_file and (args.with_audio or args.decoded):
-            mux_audio(Path(args.save), Path(args.source))
-        print(f"Saved real-time demo video -> {args.save}")
-    if not args.no_gui:
-        cv2.destroyAllWindows()
+                t_s = (time.perf_counter() - mic._t0) if (use_live_mic and mic._t0 is not None) else (frame_idx / max(1.0, fps_in))
+                vis = frame.copy()
+
+                # 1. Live YOLO update every --yolo-every frames (or every frame until first lock)
+                run_yolo = (grid is None) or show_yolo or (live_track and frame_idx % max(1, args.yolo_every) == 0)
+                if run_yolo:
+                    res = yolo.predict(frame, conf=args.conf, verbose=False)[0]
+                    if show_yolo:
+                        vis = res.plot()
+                    if grid is None or live_track:
+                        frame_dets = []
+                        if res.masks is not None and res.boxes is not None:
+                            for poly, cls_id, conf in zip(
+                                res.masks.xy, res.boxes.cls.int().tolist(), res.boxes.conf.tolist()
+                            ):
+                                z = parse_zone_num(names[cls_id])
+                                if z is not None and 1 <= z <= 12 and len(poly) >= 3:
+                                    frame_dets.append({"zone": z, "conf": float(conf), "poly": np.asarray(poly, float)})
+                        if frame_dets:
+                            recent_dets.append(frame_dets)
+                            pooled = [d for batch in recent_dets for d in batch]
+                            if len(pooled) >= 4:
+                                try:
+                                    cand = fit_grid_from_detections(pooled, w, h, top_string=top_string)
+                                    if cand["inlier_detections"] >= 3:
+                                        grid = blend_grids(grid, cand, alpha=args.smooth, img_w=w)
+                                except ValueError:
+                                    pass
+
+                # 2. MediaPipe hand tracking (every frame)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                ts_ms = int(frame_idx * 1000 / max(1.0, fps_in))
+                mp_res = hand_lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts_ms)
+                pts, _ = pick_hand(mp_res, w, h, args.fretting_hand, side=args.fretting_side)
+                tips = pts[list(TIPS)] if pts is not None else None
+
+                # 3A. Synchronized pre-recorded video audio events
+                while next_ev_idx < len(audio_events) and t_s >= audio_events[next_ev_idx]["time_s"] + 0.04:
+                    ev = audio_events[next_ev_idx]
+                    if ev["sf"] is None and ev["cands"]:
+                        if grid is not None and tips is not None:
+                            rel = tips - np.array(grid["origin"], dtype=float)
+                            tips_st = np.stack([rel @ np.array(grid["u"]), rel @ np.array(grid["v"])], axis=1)
+                            em = emission_costs(ev["cands"], tips_st, grid, max_fret=max_fret)
+                            ev["sf"] = min(ev["cands"], key=lambda c: (em[c], c[1]))
+                        else:
+                            ev["sf"] = min(ev["cands"], key=lambda c: (c[1], c[0]))
+                    last_audio_ev = ev
+                    last_audio_t = t_s
+                    tab_history.append(ev)
+                    next_ev_idx += 1
+
+                # 3B. Live microphone events (online pitch + grid/hand + 1-step Markov transition)
+                if mic is not None:
+                    while True:
+                        try:
+                            onset_t, samples = mic.event_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        ev = estimate_pitch_event(samples, mic.sr, max_fret=max_fret, t_s=onset_t)
+                        if ev is None:
+                            continue
+                        if grid is not None and tips is not None:
+                            rel = tips - np.array(grid["origin"], dtype=float)
+                            tips_st = np.stack([rel @ np.array(grid["u"]), rel @ np.array(grid["v"])], axis=1)
+                            em = emission_costs(ev["cands"], tips_st, grid, max_fret=max_fret)
+                            if prev_sf is not None:
+                                dt_note = max(0.05, onset_t - prev_t)
+                                scored = {}
+                                anchors = {}
+                                for c in ev["cands"]:
+                                    tc, anc = transition_cost(prev_sf, prev_anchor, c, dt_note)
+                                    scored[c] = em[c] + tc
+                                    anchors[c] = anc
+                            else:
+                                scored = em
+                                anchors = {c: float(c[1]) for c in ev["cands"]}
+                            ranked = sorted(ev["cands"], key=lambda c: (scored[c], c[1]))
+                            best = ranked[0]
+                            margin = (scored[ranked[1]] - scored[ranked[0]]) if len(ranked) >= 2 else 99.0
+                            ev["sf"] = best
+                            ev["has_hand"] = True
+                            ev["ranked"] = ranked[:2]
+                            ev["margin"] = margin
+                            ev["low_conf"] = len(ev["cands"]) > 1 and margin < 0.75
+                            prev_sf = best
+                            prev_anchor = anchors[best]
+                            prev_t = onset_t
+                        else:
+                            ev["sf"] = min(ev["cands"], key=lambda c: (c[1], c[0]))
+                            ev["has_hand"] = False
+                            ev["low_conf"] = len(ev["cands"]) > 1
+                        last_audio_ev = ev
+                        last_audio_t = t_s
+                        tab_history.append(ev)
+
+                active_cells = []
+                if grid is not None:
+                    hl = []
+                    if tips is not None:
+                        active_cells = map_fingertips_to_cells(tips, grid, max_fret=max_fret)
+                        for fn, s_num, fr, _ in active_cells:
+                            note_lbl = f"{fn} {midi_to_name(STANDARD_TUNING[s_num] + fr)}"
+                            hl.append((s_num, fr, FINGER_COLORS[fn], note_lbl))
+                    # Highlight the recently plucked audio+vision note strongly for 0.6s
+                    if last_audio_ev is not None and (t_s - last_audio_t) <= 0.65 and last_audio_ev["sf"] is not None:
+                        s_hit, f_hit = last_audio_ev["sf"]
+                        c_hit = (0, 210, 255) if last_audio_ev["low_conf"] else (0, 255, 0)
+                        hl.append((s_hit, f_hit, c_hit, f"PLUCK {last_audio_ev['note']}"))
+                    vis = draw_grid_overlay(vis, grid, highlight=hl)
+
+                if tips is not None:
+                    for (x, y), fn in zip(tips, ("I", "M", "R", "P")):
+                        cv2.circle(vis, (int(x), int(y)), 6, FINGER_COLORS[fn], -1, cv2.LINE_AA)
+                        cv2.putText(vis, fn, (int(x) + 7, int(y) - 6),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, FINGER_COLORS[fn], 2, cv2.LINE_AA)
+
+                # 4. FPS + HUD + live audio tab bar
+                now = time.perf_counter()
+                fps_hist.append(1.0 / max(1e-4, now - t_prev))
+                t_prev = now
+                show_ev = last_audio_ev if (last_audio_ev is not None and (t_s - last_audio_t) <= 0.9) else None
+                vis = draw_hud(
+                    vis, float(np.mean(fps_hist)), grid is not None, live_track,
+                    max_fret, active_cells, show_yolo, top_string,
+                    last_audio_ev=show_ev, tab_history=tab_history,
+                    mic_level=(mic.level if mic is not None else None),
+                    mic_thresh=(mic.thresh if mic is not None else None),
+                )
+
+                if writer is not None:
+                    writer.write(vis)
+                if not args.no_gui:
+                    cv2.imshow("TabSight Real-Time Detector", vis)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        break
+                    elif key == ord("l"):
+                        live_track = not live_track
+                    elif key == ord("r"):
+                        grid = None
+                        recent_dets.clear()
+                        live_track = True
+                    elif key == ord("y"):
+                        show_yolo = not show_yolo
+                    elif key == ord("f"):
+                        max_fret = 12 if max_fret == 5 else 5
+                    elif key == ord("s"):
+                        top_string = 1 if top_string == 6 else 6
+                        if grid is not None:
+                            c = canonicalize_grid(grid)
+                            c["top_string"] = top_string
+                            grid = rebuild_grid(c)
+                    elif key == ord("m"):
+                        mirror = not mirror
+                    elif key == ord("c") and tab_history is not None:
+                        tab_history.clear()
+                        last_audio_ev = None
+                        prev_sf = None
+                        prev_anchor = 0.0
+                    elif key == ord("w") and tab_history:
+                        ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        tab_out = Path(args.save_tab) if args.save_tab else (ROOT / "outputs" / "live" / f"live_tab_{ts_tag}.txt")
+                        saved = save_live_tab(tab_history, tab_out)
+                        if saved:
+                            print(f"Saved live editable tab -> {saved}")
+                    elif key == ord("[") and mic is not None:
+                        mic.thresh = float(np.clip(mic.thresh * 0.8, 0.005, 0.30))
+                    elif key == ord("]") and mic is not None:
+                        mic.thresh = float(np.clip(mic.thresh * 1.25, 0.005, 0.30))
+                frame_idx += 1
+    finally:
+        if mic is not None:
+            mic.stop()
+        cap.release()
+        if writer is not None:
+            writer.release()
+            if is_video_file and (args.with_audio or args.decoded):
+                mux_audio(Path(args.save), Path(args.source))
+            elif use_live_mic and mic_wav_path is not None and mic_wav_path.exists():
+                mux_audio(Path(args.save), mic_wav_path)
+                try:
+                    mic_wav_path.unlink()
+                except OSError:
+                    pass
+            print(f"Saved real-time demo video -> {args.save}")
+        if args.save_tab and tab_history:
+            saved = save_live_tab(tab_history, Path(args.save_tab))
+            if saved:
+                print(f"Saved live editable tab -> {saved}")
+        if not args.no_gui:
+            cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
